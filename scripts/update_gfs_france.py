@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -151,6 +151,13 @@ class DepartmentData:
     global_point_ids: np.ndarray
     points: list[list[Any]]
     communes: list[list[Any]]
+    # Points au large (config/points-mer.json), sans commune : publiés à part
+    # sous la clé « mer » pour que les cartes colorent la mer avec de vraies
+    # valeurs. Les tableaux « points » et « forecast » restent inchangés.
+    sea_global_ids: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int64)
+    )
+    sea_points: list[list[Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -170,6 +177,11 @@ def parse_args() -> argparse.Namespace:
         "--catalog",
         default="config/communes-france.json",
         help="Catalogue officiel des communes de France",
+    )
+    parser.add_argument(
+        "--sea-points",
+        default=str(Path(__file__).resolve().parents[1] / "config" / "points-mer.json"),
+        help="Points au large publiés à part (clé « mer » des départements)",
     )
     parser.add_argument(
         "--output-dir",
@@ -248,7 +260,90 @@ def rain_nearby_points(latitude: float, longitude: float) -> dict[int, tuple[flo
     return result
 
 
-def load_catalog(path: Path) -> NationalCatalog:
+def load_sea_points(path: Path | None) -> dict[str, list[tuple[float, float]]]:
+    """Points au large par département ({} si le fichier est absent)."""
+
+    if path is None or not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    return {
+        str(code).upper(): [(float(entry[0]), float(entry[1])) for entry in entries]
+        for code, entries in (payload.get("departements") or {}).items()
+    }
+
+
+def add_sea_points(
+    departments: dict[str, "DepartmentData"],
+    model_indexes: list[int],
+    global_identifier: dict[int, int],
+    point_departments: list[str],
+    point_latitudes: np.ndarray,
+    point_longitudes: np.ndarray,
+    sea_by_department: dict[str, list[tuple[float, float]]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ajoute les points au large à la fin du catalogue (indices globaux
+    nouveaux, jamais rattachés à une commune) ; un nœud déjà présent est
+    réutilisé."""
+
+    extra_latitudes: list[float] = []
+    extra_longitudes: list[float] = []
+    for code, targets in sorted(sea_by_department.items()):
+        department = departments.get(code)
+        if department is None:
+            continue
+        sea_ids: list[int] = []
+        sea_compact: list[list[Any]] = []
+        for latitude, longitude in targets:
+            model_index, model_latitude, model_longitude = grid_index(latitude, longitude)
+            global_id = global_identifier.get(model_index)
+            if global_id is None:
+                global_id = len(model_indexes)
+                global_identifier[model_index] = global_id
+                model_indexes.append(model_index)
+                point_departments.append("")
+                extra_latitudes.append(model_latitude)
+                extra_longitudes.append(model_longitude)
+            if global_id in sea_ids:
+                continue
+            sea_ids.append(global_id)
+            sea_compact.append(
+                [model_index, round(model_latitude, 5), round(model_longitude, 5)]
+            )
+        department.sea_global_ids = np.asarray(sea_ids, dtype=np.int64)
+        department.sea_points = sea_compact
+    if not extra_latitudes:
+        return point_latitudes, point_longitudes
+    LOGGER.info("Points au large ajoutés : %s", len(extra_latitudes))
+    return (
+        np.concatenate([point_latitudes, np.asarray(extra_latitudes, dtype=np.float64)]),
+        np.concatenate([point_longitudes, np.asarray(extra_longitudes, dtype=np.float64)]),
+    )
+
+
+def write_sea_block(output: Any, forecast_directory: Path, department: "DepartmentData") -> None:
+    """Clé « mer » : points au large et leurs prévisions (mêmes colonnes que
+    « forecast »), sans commune. Rien pour un département sans point au large."""
+
+    sea_lines = forecast_directory / f"{department.code}.mer.ndjson"
+    if not len(department.sea_global_ids) or not sea_lines.is_file():
+        return
+    output.write(',"mer":{"points":')
+    json.dump(department.sea_points, output, ensure_ascii=False, separators=(",", ":"))
+    output.write(',"forecast":[')
+    first = True
+    with sea_lines.open("r", encoding="utf-8") as lines:
+        for line in lines:
+            if not line.strip():
+                continue
+            if not first:
+                output.write(",")
+            output.write(line.strip())
+            first = False
+    output.write("]}")
+
+
+def load_catalog(path: Path, sea_points_path: Path | None = None) -> NationalCatalog:
     with path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     raw_communes = payload.get("communes") or []
@@ -340,6 +435,15 @@ def load_catalog(path: Path) -> NationalCatalog:
         raise RuntimeError(
             f"Nombre inattendu de départements métropolitains : {len(departments)}"
         )
+    point_latitudes, point_longitudes = add_sea_points(
+        departments,
+        model_indexes,
+        global_identifier,
+        point_departments,
+        point_latitudes,
+        point_longitudes,
+        load_sea_points(sea_points_path),
+    )
     LOGGER.info(
         "Catalogue GFS : %s communes, %s points GFS 0,25°, %s départements",
         len(raw_communes),
@@ -1425,7 +1529,9 @@ def write_departments(
                         output.write(",")
                     output.write(line.strip())
                     first = False
-            output.write("]}\n")
+            output.write("]")
+            write_sea_block(output, forecast_directory, department)
+            output.write("}\n")
         size = destination.stat().st_size
         total_size += size
         department_index[code] = {
@@ -1609,6 +1715,11 @@ def build_product(
         code: (forecast_directory / f"{code}.ndjson").open("w", encoding="utf-8")
         for code in catalog.departments
     }
+    sea_handles = {
+        code: (forecast_directory / f"{code}.mer.ndjson").open("w", encoding="utf-8")
+        for code, department in catalog.departments.items()
+        if len(department.sea_global_ids)
+    }
     grid = NationalGrid(catalog)
     map_sampler = MapSampler(MAP_WIDTH, MAP_HEIGHT)
     map_renderer = GFSMapRenderer(
@@ -1672,6 +1783,10 @@ def build_product(
                             department.points[position].append(
                                 json_number(point_altitude[int(global_id)], integer=True)
                             )
+                        for position, global_id in enumerate(department.sea_global_ids):
+                            department.sea_points[position].append(
+                                json_number(point_altitude[int(global_id)], integer=True)
+                            )
                 assert point_altitude is not None and map_altitude is not None
                 point_raw = step.pop("values")
                 map_raw = step.pop("map_values")
@@ -1709,11 +1824,24 @@ def build_product(
                         separators=(",", ":"),
                     )
                     line_handles[code].write("\n")
+                for code, handle in sea_handles.items():
+                    json.dump(
+                        [
+                            iso_time,
+                            compact_rows(transformed, catalog.departments[code].sea_global_ids),
+                        ],
+                        handle,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    handle.write("\n")
             finally:
                 for path in current_paths:
                     path.unlink(missing_ok=True)
     finally:
         for handle in line_handles.values():
+            handle.close()
+        for handle in sea_handles.values():
             handle.close()
 
     generated_at = iso_utc(datetime.now(timezone.utc))
@@ -1834,7 +1962,7 @@ def main() -> int:
         raise ValueError("forecast-hours doit être compris entre 3 et 360")
     if args.forecast_hours % 3:
         raise ValueError("forecast-hours doit être un multiple de 3")
-    catalog = load_catalog(Path(args.catalog))
+    catalog = load_catalog(Path(args.catalog), sea_points_path=Path(args.sea_points))
     selected = select_ready_run(args.current_metadata_url, args.forecast_hours, args.force)
     if selected is None:
         LOGGER.info("Aucun nouveau run à publier")
