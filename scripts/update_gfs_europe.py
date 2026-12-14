@@ -8,7 +8,9 @@ numériques compactes « CEV1 » sur le cadre -45° à 41° de longitude, 28° �
 - ``temperature`` : température à 2 m (°C) ;
 - ``pluie_1h`` : pluie tombée depuis l'échéance précédente (mm) ;
 - ``temperature_850``, ``humidite_850``, ``geopotentiel_850`` : température (°C), humidité relative (%) et
-  géopotentiel (m) à 850 hPa, pour le calcul des fronts.
+  géopotentiel (m) à 850 hPa, pour le calcul des fronts ;
+- ``jet_stream`` : vitesse du vent à 300 hPa (km/h), comme la grille du même nom du pipeline CEP ; ``vent_300_u`` et
+  ``vent_300_v`` : ses composantes vers l'est et vers le nord (km/h), pour les flèches de direction.
 
 Échéances : toutes les 3 h jusqu'à +120 h, puis toutes les 6 h jusqu'à +360 h. Les données viennent du filtre
 NOMADS de la NOAA (sous-domaine et variables seulement : ~0,7 Mo par échéance).
@@ -141,7 +143,8 @@ def download_step(run: datetime, lead: int, destination: Path) -> None:
         "file": f"gfs.t{cycle}z.pgrb2.0p25.f{lead:03d}",
         "dir": f"/gfs.{run:%Y%m%d}/{cycle}/atmos",
         "var_PRMSL": "on", "var_TMP": "on", "var_RH": "on", "var_HGT": "on", "var_APCP": "on",
-        "lev_mean_sea_level": "on", "lev_850_mb": "on", "lev_2_m_above_ground": "on", "lev_surface": "on",
+        "var_UGRD": "on", "var_VGRD": "on",
+        "lev_mean_sea_level": "on", "lev_850_mb": "on", "lev_300_mb": "on", "lev_2_m_above_ground": "on", "lev_surface": "on",
         "subregion": "",
         "leftlon": str(BOUNDS["west"]), "rightlon": str(BOUNDS["east"]),
         "toplat": str(BOUNDS["north"]), "bottomlat": str(BOUNDS["south"]),
@@ -156,6 +159,7 @@ def read_fields(path: Path) -> tuple[dict[str, np.ndarray], tuple[int, float] | 
     depuis le début du run sous la forme (début de la période, valeurs)."""
     fields: dict[str, np.ndarray] = {}
     rain: tuple[int, np.ndarray] | None = None
+    wind_300: dict[str, np.ndarray] = {}
     with path.open("rb") as handle:
         while True:
             gid = codes_grib_new_from_file(handle)
@@ -182,6 +186,8 @@ def read_fields(path: Path) -> tuple[dict[str, np.ndarray], tuple[int, float] | 
                         fields["humidite_850"] = values
                     elif name == "gh":
                         fields["geopotentiel_850"] = values
+                elif level_type == "isobaricInhPa" and level == 300 and name in ("u", "v"):
+                    wind_300[name] = values * 3.6
                 elif name == "tp":
                     # Deux cumuls par fichier : depuis le début du run (0-N) et depuis la dernière remise à zéro ;
                     # on garde celui qui commence le plus tôt.
@@ -190,6 +196,11 @@ def read_fields(path: Path) -> tuple[dict[str, np.ndarray], tuple[int, float] | 
                         rain = (start, values)
             finally:
                 codes_release(gid)
+    # Jet stream : vent à 300 hPa (km/h), vitesse et composantes.
+    if "u" in wind_300 and "v" in wind_300:
+        fields["jet_stream"] = np.hypot(wind_300["u"], wind_300["v"])
+        fields["vent_300_u"] = wind_300["u"]
+        fields["vent_300_v"] = wind_300["v"]
     return fields, rain
 
 

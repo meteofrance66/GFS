@@ -59,7 +59,7 @@ jobs:
           index = json.loads((root / "maps-europe/index.json").read_text(encoding="utf-8"))
           steps = index["steps"]
           assert len(steps) >= 41, len(steps)
-          for key in ("pression", "temperature", "temperature_850", "humidite_850", "geopotentiel_850"):
+          for key in ("pression", "temperature", "temperature_850", "humidite_850", "geopotentiel_850", "jet_stream", "vent_300_u", "vent_300_v"):
               assert key in steps[1]["probes"], key
           raw = gzip.decompress((root / steps[1]["probes"]["pression"]).read_bytes())
           magic, width, height, minimum, maximum = struct.unpack("<4sHHff", raw[:16])
